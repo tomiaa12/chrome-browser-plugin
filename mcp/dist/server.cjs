@@ -10565,6 +10565,7 @@ module.exports = __toCommonJS(server_exports);
 var import_node_child_process = require("node:child_process");
 var import_node_fs = require("node:fs");
 var import_promises = require("node:fs/promises");
+var import_node_http = require("node:http");
 var import_node_module = require("node:module");
 var import_node_path = require("node:path");
 var import_node_url = require("node:url");
@@ -24663,6 +24664,10 @@ var WS_HOST = process.env.CHROME_MCP_WS_HOST || "127.0.0.1";
 var WS_PORT = Number(process.env.CHROME_MCP_WS_PORT || 9527);
 var REQUEST_TIMEOUT_MS = Number(process.env.CHROME_MCP_TIMEOUT_MS || 3e4);
 var MCP_NAME = "chrome-browser-plugin";
+var HUB_PATH = "/hub";
+var CLIENT_PATH = "/mcp-client";
+var HUB_PROBE_TIMEOUT_MS = 800;
+var BRIDGE_RETRY_MS = 300;
 function readPackageJsonVersion(filePath) {
   try {
     const version2 = JSON.parse((0, import_node_fs.readFileSync)(filePath, "utf8")).version;
@@ -24709,32 +24714,91 @@ function readMcpVersion() {
     if (version2) return version2;
   }
   try {
-    const built = "1.2.4";
+    const built = "1.2.5";
     if (typeof built === "string" && built) return built;
   } catch (_) {
   }
   return "0.0.0";
 }
 var extensionSocket = null;
+var hubSocket = null;
+var bridgeMode = null;
+var activeHttpServer = null;
 var activeWss = null;
+var hubClients = /* @__PURE__ */ new Set();
 var pendingRequests = /* @__PURE__ */ new Map();
+var hubForwarded = /* @__PURE__ */ new Map();
 var shuttingDown = false;
+var bridgeStarting = false;
+var bridgeRetryTimer = null;
 function log(...args) {
   console.error("[chrome-browser-plugin]", ...args);
 }
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+function extensionConnected() {
+  return Boolean(extensionSocket && extensionSocket.readyState === import_websocket.default.OPEN);
+}
+function hubClientConnected() {
+  return Boolean(hubSocket && hubSocket.readyState === import_websocket.default.OPEN);
+}
+function rejectAllPending(reason) {
+  for (const [, pending] of pendingRequests) {
+    clearTimeout(pending.timer);
+    pending.reject(new Error(reason));
+  }
+  pendingRequests.clear();
+}
+function rejectAllForwarded(reason) {
+  for (const [hubRequestId, forwarded] of hubForwarded) {
+    clearTimeout(forwarded.timer);
+    try {
+      forwarded.client.send(
+        JSON.stringify({
+          requestId: forwarded.clientRequestId,
+          success: false,
+          data: { error: reason }
+        })
+      );
+    } catch (_) {
+    }
+    hubForwarded.delete(hubRequestId);
+  }
+}
+function closeHubSocket() {
+  if (!hubSocket) return;
+  try {
+    hubSocket.terminate();
+  } catch (_) {
+  }
+  hubSocket = null;
+}
 function closeWebSocketServer() {
   const wss = activeWss;
+  const httpServer = activeHttpServer;
   activeWss = null;
-  if (!wss) return;
-  try {
-    for (const client of wss.clients) {
-      try {
-        client.terminate();
-      } catch (_) {
+  activeHttpServer = null;
+  hubClients.clear();
+  rejectAllForwarded("MCP hub shutting down");
+  if (wss) {
+    try {
+      for (const client of wss.clients) {
+        try {
+          client.terminate();
+        } catch (_) {
+        }
       }
+      wss.close();
+    } catch (_) {
     }
-    wss.close();
-  } catch (_) {
+  }
+  if (httpServer) {
+    try {
+      httpServer.close();
+      httpServer.closeAllConnections?.();
+    } catch (_) {
+    }
   }
   if (extensionSocket) {
     try {
@@ -24743,17 +24807,19 @@ function closeWebSocketServer() {
     }
     extensionSocket = null;
   }
+  closeHubSocket();
+  bridgeMode = null;
 }
 function shutdown(reason) {
   if (shuttingDown) return;
   shuttingDown = true;
   log(`Shutting down (${reason})`);
-  closeWebSocketServer();
-  for (const [, pending] of pendingRequests) {
-    clearTimeout(pending.timer);
-    pending.reject(new Error(`MCP shutting down: ${reason}`));
+  if (bridgeRetryTimer) {
+    clearTimeout(bridgeRetryTimer);
+    bridgeRetryTimer = null;
   }
-  pendingRequests.clear();
+  closeWebSocketServer();
+  rejectAllPending(`MCP shutting down: ${reason}`);
   setTimeout(() => process.exit(0), 50).unref?.();
 }
 function listListenPids(port) {
@@ -24796,10 +24862,28 @@ function killPid(pid, force) {
   }
   process.kill(pid, force ? "SIGKILL" : "SIGTERM");
 }
+function isOwnMcpProcess(pid) {
+  try {
+    const command = process.platform === "win32" ? (0, import_node_child_process.execFileSync)(
+      "powershell",
+      [
+        "-NoProfile",
+        "-Command",
+        `(Get-CimInstance Win32_Process -Filter "ProcessId=${pid}").CommandLine`
+      ],
+      { encoding: "utf8" }
+    ) : (0, import_node_child_process.execFileSync)("ps", ["-p", String(pid), "-o", "command="], {
+      encoding: "utf8"
+    });
+    return command.includes(MCP_NAME);
+  } catch {
+    return false;
+  }
+}
 function freeListenPort(port, done) {
-  const pids = listListenPids(port);
+  const pids = listListenPids(port).filter(isOwnMcpProcess);
   if (pids.length === 0) {
-    log(`Port ${port} reported in use, but no other LISTEN pid found`);
+    log(`Port ${port} in use, but no other ${MCP_NAME} process to reclaim`);
     done();
     return;
   }
@@ -24813,6 +24897,7 @@ function freeListenPort(port, done) {
   }
   setTimeout(() => {
     for (const pid of listListenPids(port)) {
+      if (!pids.includes(pid)) continue;
       try {
         killPid(pid, true);
         log(`Force-killed pid ${pid} still holding port ${port}`);
@@ -24823,102 +24908,382 @@ function freeListenPort(port, done) {
     done();
   }, 250);
 }
-function startWebSocketServer(retryLeft = 10) {
-  if (shuttingDown) return null;
-  const wss = new import_websocket_server.default({
-    host: WS_HOST,
-    port: WS_PORT
-  });
-  activeWss = wss;
-  wss.on("listening", () => {
-    log(`WebSocket server listening on ws://${WS_HOST}:${WS_PORT}`);
-  });
-  wss.on("connection", (ws) => {
-    if (extensionSocket && extensionSocket.readyState === import_websocket.default.OPEN) {
-      log("Replacing previous Chrome extension connection");
-      extensionSocket.close();
+function hubInfo() {
+  return {
+    name: MCP_NAME,
+    role: "hub",
+    version: readMcpVersion(),
+    pid: process.pid,
+    extensionConnected: extensionConnected(),
+    clients: hubClients.size
+  };
+}
+async function probeHub() {
+  try {
+    const res = await fetch(`http://${WS_HOST}:${WS_PORT}${HUB_PATH}`, {
+      signal: AbortSignal.timeout(HUB_PROBE_TIMEOUT_MS)
+    });
+    if (!res.ok) return null;
+    const data = await res.json();
+    if (data?.name === MCP_NAME && data?.role === "hub") return data;
+    return null;
+  } catch {
+    return null;
+  }
+}
+async function waitForHub(attempts = 8) {
+  for (let i = 0; i < attempts; i += 1) {
+    const hub = await probeHub();
+    if (hub) return hub;
+    await sleep(50);
+  }
+  return null;
+}
+function scheduleBridgeRestart(delayMs = BRIDGE_RETRY_MS) {
+  if (shuttingDown || bridgeRetryTimer) return;
+  bridgeRetryTimer = setTimeout(() => {
+    bridgeRetryTimer = null;
+    startBridge().catch((error2) => {
+      log("Bridge restart failed:", error2?.message || String(error2));
+      scheduleBridgeRestart(Math.min(delayMs * 2, 1e4));
+    });
+  }, delayMs);
+}
+function resolvePendingResponse(message) {
+  const { requestId, success, data } = message;
+  if (!requestId || !pendingRequests.has(requestId)) {
+    return false;
+  }
+  const pending = pendingRequests.get(requestId);
+  pendingRequests.delete(requestId);
+  clearTimeout(pending.timer);
+  if (success) {
+    pending.resolve(data);
+  } else {
+    const errorMessage = data && typeof data.error === "string" ? data.error : "Chrome extension returned an error";
+    pending.reject(new Error(errorMessage));
+  }
+  return true;
+}
+function attachHeartbeat(ws) {
+  const heartbeatTimer = setInterval(() => {
+    if (ws.readyState === import_websocket.default.OPEN) {
+      ws.send(JSON.stringify({ type: "_heartbeat" }));
     }
-    extensionSocket = ws;
-    log("Chrome extension connected");
-    const heartbeatTimer = setInterval(() => {
-      if (ws.readyState === import_websocket.default.OPEN) {
-        ws.send(JSON.stringify({ type: "_heartbeat" }));
+  }, 2e4);
+  ws.on("close", () => clearInterval(heartbeatTimer));
+  return heartbeatTimer;
+}
+function attachExtension(ws) {
+  if (extensionSocket && extensionSocket.readyState === import_websocket.default.OPEN) {
+    log("Replacing previous Chrome extension connection");
+    extensionSocket.close();
+  }
+  extensionSocket = ws;
+  log("Chrome extension connected");
+  attachHeartbeat(ws);
+  ws.on("message", (raw) => {
+    let message;
+    try {
+      message = JSON.parse(raw.toString());
+    } catch (error2) {
+      log("Invalid JSON from extension:", error2?.message || String(error2));
+      return;
+    }
+    if (message.type === "_heartbeat" || message.type === "_hello") {
+      return;
+    }
+    const { requestId, success, data } = message;
+    if (requestId && hubForwarded.has(requestId)) {
+      const forwarded = hubForwarded.get(requestId);
+      hubForwarded.delete(requestId);
+      clearTimeout(forwarded.timer);
+      try {
+        forwarded.client.send(
+          JSON.stringify({
+            requestId: forwarded.clientRequestId,
+            success,
+            data
+          })
+        );
+      } catch (error2) {
+        log("Failed to reply hub client:", error2?.message || String(error2));
       }
-    }, 2e4);
+      return;
+    }
+    resolvePendingResponse(message);
+  });
+  ws.on("close", () => {
+    if (extensionSocket === ws) {
+      extensionSocket = null;
+      log("Chrome extension disconnected");
+      rejectAllForwarded(
+        "Chrome extension is not connected. Load the extension in Chrome and ensure it can reach ws://127.0.0.1:9527"
+      );
+    }
+  });
+  ws.on("error", (error2) => {
+    log("WebSocket client error:", error2?.message || String(error2));
+  });
+}
+function attachHubClient(ws) {
+  hubClients.add(ws);
+  log(`Hub client connected (${hubClients.size})`);
+  attachHeartbeat(ws);
+  try {
+    ws.send(
+      JSON.stringify({
+        type: "_hello_ack",
+        role: "hub",
+        extensionConnected: extensionConnected(),
+        clients: hubClients.size
+      })
+    );
+  } catch (_) {
+  }
+  ws.on("message", (raw) => {
+    let message;
+    try {
+      message = JSON.parse(raw.toString());
+    } catch (error2) {
+      log("Invalid JSON from hub client:", error2?.message || String(error2));
+      return;
+    }
+    if (message.type === "_heartbeat" || message.type === "_hello") {
+      return;
+    }
+    const { requestId, type, payload } = message;
+    if (!requestId || !type) return;
+    if (!extensionConnected()) {
+      ws.send(
+        JSON.stringify({
+          requestId,
+          success: false,
+          data: {
+            error: "Chrome extension is not connected. Load the extension in Chrome and ensure it can reach ws://127.0.0.1:9527"
+          }
+        })
+      );
+      return;
+    }
+    const hubRequestId = crypto.randomUUID();
+    const timeoutMs = Number(message.timeoutMs) || REQUEST_TIMEOUT_MS;
+    const timer = setTimeout(() => {
+      hubForwarded.delete(hubRequestId);
+      try {
+        ws.send(
+          JSON.stringify({
+            requestId,
+            success: false,
+            data: { error: `Request timed out after ${timeoutMs}ms: ${type}` }
+          })
+        );
+      } catch (_) {
+      }
+    }, timeoutMs);
+    hubForwarded.set(hubRequestId, {
+      client: ws,
+      clientRequestId: requestId,
+      timer
+    });
+    extensionSocket.send(
+      JSON.stringify({
+        requestId: hubRequestId,
+        type,
+        payload: payload || {}
+      })
+    );
+  });
+  ws.on("close", () => {
+    hubClients.delete(ws);
+    for (const [hubRequestId, forwarded] of hubForwarded) {
+      if (forwarded.client === ws) {
+        clearTimeout(forwarded.timer);
+        hubForwarded.delete(hubRequestId);
+      }
+    }
+    log(`Hub client disconnected (${hubClients.size})`);
+  });
+  ws.on("error", (error2) => {
+    log("Hub client socket error:", error2?.message || String(error2));
+  });
+}
+function startHubServer(retryLeft = 3) {
+  if (shuttingDown) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    const httpServer = (0, import_node_http.createServer)((req, res) => {
+      const pathname = new URL(req.url || "/", `http://${WS_HOST}`).pathname;
+      if (req.method === "GET" && pathname === HUB_PATH) {
+        const body = JSON.stringify(hubInfo());
+        res.writeHead(200, {
+          "content-type": "application/json; charset=utf-8",
+          "cache-control": "no-store"
+        });
+        res.end(body);
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    const wss = new import_websocket_server.default({
+      server: httpServer,
+      // 浏览器发起的连接带 Origin，不能让网页借 /mcp-client 操控扩展
+      verifyClient: ({ req }) => {
+        const pathname = new URL(req.url || "/", `http://${WS_HOST}`).pathname;
+        return pathname !== CLIENT_PATH || !req.headers.origin;
+      }
+    });
+    wss.on("error", () => {
+    });
+    activeHttpServer = httpServer;
+    activeWss = wss;
+    wss.on("connection", (ws, req) => {
+      const pathname = new URL(req.url || "/", `http://${WS_HOST}`).pathname;
+      if (pathname === CLIENT_PATH) {
+        attachHubClient(ws);
+        return;
+      }
+      attachExtension(ws);
+    });
+    httpServer.on("error", (error2) => {
+      const msg = error2?.message || String(error2);
+      const code = error2?.code;
+      log("Hub server error:", msg);
+      if (activeHttpServer === httpServer) {
+        activeHttpServer = null;
+      }
+      if (activeWss === wss) {
+        activeWss = null;
+      }
+      try {
+        wss.close();
+      } catch (_) {
+      }
+      try {
+        httpServer.close();
+      } catch (_) {
+      }
+      if (code === "EADDRINUSE" || /EADDRINUSE/i.test(msg)) {
+        waitForHub().then((hub) => {
+          if (hub) {
+            log(`Port ${WS_PORT} held by hub pid ${hub.pid}; joining as client`);
+            return connectAsHubClient();
+          }
+          if (retryLeft > 0) {
+            log(
+              `Port ${WS_PORT} in use by a non-hub process; reclaiming (${retryLeft} left).`
+            );
+            return new Promise((done, fail) => {
+              freeListenPort(WS_PORT, () => {
+                setTimeout(() => {
+                  startHubServer(retryLeft - 1).then(done, fail);
+                }, 100);
+              });
+            });
+          }
+          throw new Error(
+            `ws://${WS_HOST}:${WS_PORT} still in use. Set CHROME_MCP_WS_PORT or free the port manually.`
+          );
+        }).then(() => resolve(), reject);
+        return;
+      }
+      reject(error2);
+    });
+    httpServer.listen(WS_PORT, WS_HOST, () => {
+      bridgeMode = "hub";
+      log(`Hub listening on ws://${WS_HOST}:${WS_PORT}`);
+      resolve();
+    });
+  });
+}
+function connectAsHubClient() {
+  if (shuttingDown) return Promise.resolve();
+  closeHubSocket();
+  return new Promise((resolve, reject) => {
+    const ws = new import_websocket.default(`ws://${WS_HOST}:${WS_PORT}${CLIENT_PATH}`);
+    hubSocket = ws;
+    let settled = false;
+    const fail = (error2) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(handshakeTimer);
+      if (hubSocket === ws) hubSocket = null;
+      ws.terminate();
+      reject(error2);
+    };
+    const handshakeTimer = setTimeout(
+      () => fail(new Error("Hub handshake timed out")),
+      3e3
+    );
+    ws.on("open", () => {
+      try {
+        ws.send(JSON.stringify({ type: "_hello", role: "mcp-client" }));
+      } catch (error2) {
+        fail(error2);
+      }
+    });
     ws.on("message", (raw) => {
       let message;
       try {
         message = JSON.parse(raw.toString());
       } catch (error2) {
-        log("Invalid JSON from extension:", error2?.message || String(error2));
+        log("Invalid JSON from hub:", error2?.message || String(error2));
         return;
       }
-      if (message.type === "_heartbeat") {
+      if (message.type === "_heartbeat") return;
+      if (message.type === "_hello_ack") {
+        if (settled || hubSocket !== ws) return;
+        settled = true;
+        clearTimeout(handshakeTimer);
+        bridgeMode = "client";
+        log(`Joined hub on ws://${WS_HOST}:${WS_PORT}${CLIENT_PATH}`);
+        resolve();
         return;
       }
-      const { requestId, success, data } = message;
-      if (!requestId || !pendingRequests.has(requestId)) {
-        return;
-      }
-      const pending = pendingRequests.get(requestId);
-      pendingRequests.delete(requestId);
-      clearTimeout(pending.timer);
-      if (success) {
-        pending.resolve(data);
-      } else {
-        const errorMessage = data && typeof data.error === "string" ? data.error : "Chrome extension returned an error";
-        pending.reject(new Error(errorMessage));
-      }
+      resolvePendingResponse(message);
     });
     ws.on("close", () => {
-      clearInterval(heartbeatTimer);
-      if (extensionSocket === ws) {
-        extensionSocket = null;
-        log("Chrome extension disconnected");
+      if (hubSocket === ws) {
+        hubSocket = null;
+        if (bridgeMode === "client") {
+          bridgeMode = null;
+          log("Hub connection closed");
+          rejectAllPending("Chrome plugin hub disconnected");
+          scheduleBridgeRestart();
+        }
       }
+      fail(new Error("Hub connection closed before handshake"));
     });
     ws.on("error", (error2) => {
-      log("WebSocket client error:", error2?.message || String(error2));
+      log("Hub client error:", error2?.message || String(error2));
+      fail(error2);
     });
   });
-  wss.on("error", (error2) => {
-    const msg = error2?.message || String(error2);
-    const code = error2?.code;
-    log("WebSocket server error:", msg);
-    if (activeWss === wss) {
-      activeWss = null;
-    }
-    try {
-      wss.close();
-    } catch (_) {
-    }
-    if ((code === "EADDRINUSE" || /EADDRINUSE/i.test(msg)) && retryLeft > 0) {
-      log(
-        `Port ${WS_PORT} in use; killing holders then retrying (${retryLeft} left).`
-      );
-      freeListenPort(WS_PORT, () => {
-        setTimeout(() => startWebSocketServer(retryLeft - 1), 100);
-      });
+}
+async function startBridge() {
+  if (shuttingDown || bridgeStarting) return;
+  if (bridgeMode === "hub" && activeHttpServer) return;
+  if (bridgeMode === "client" && hubClientConnected()) return;
+  bridgeStarting = true;
+  try {
+    const existing = await probeHub();
+    if (existing) {
+      log(`Found existing hub pid ${existing.pid}; joining as client`);
+      await connectAsHubClient();
       return;
     }
-    if (code === "EADDRINUSE" || /EADDRINUSE/i.test(msg)) {
-      log(
-        `Fatal: ws://${WS_HOST}:${WS_PORT} still in use after kill attempts. Set CHROME_MCP_WS_PORT or free the port manually.`
-      );
-    }
-    process.exit(1);
-  });
-  return wss;
+    await startHubServer();
+  } finally {
+    bridgeStarting = false;
+  }
 }
 function sendToExtension(type, payload = {}, options = {}) {
   const timeoutMs = Number(options.timeoutMs) || REQUEST_TIMEOUT_MS;
+  const socket = bridgeMode === "client" ? hubSocket : extensionSocket;
+  const missingMessage = bridgeMode === "client" ? "Chrome plugin hub is not connected. Retry after the shared MCP hub is running." : "Chrome extension is not connected. Load the extension in Chrome and ensure it can reach ws://127.0.0.1:9527";
   return new Promise((resolve, reject) => {
-    if (!extensionSocket || extensionSocket.readyState !== import_websocket.default.OPEN) {
-      reject(
-        new Error(
-          "Chrome extension is not connected. Load the extension in Chrome and ensure it can reach ws://127.0.0.1:9527"
-        )
-      );
+    if (!socket || socket.readyState !== import_websocket.default.OPEN) {
+      reject(new Error(missingMessage));
       return;
     }
     const requestId = crypto.randomUUID();
@@ -24927,11 +25292,12 @@ function sendToExtension(type, payload = {}, options = {}) {
       reject(new Error(`Request timed out after ${timeoutMs}ms: ${type}`));
     }, timeoutMs);
     pendingRequests.set(requestId, { resolve, reject, timer });
-    extensionSocket.send(
+    socket.send(
       JSON.stringify({
         requestId,
         type,
-        payload
+        payload,
+        ...bridgeMode === "client" ? { timeoutMs } : {}
       })
     );
   });
@@ -24945,6 +25311,25 @@ function toolText(data) {
       }
     ]
   };
+}
+function toolScreenshot(data) {
+  const png = typeof data?.pngBase64 === "string" ? data.pngBase64 : "";
+  const meta = data && typeof data === "object" ? { ...data } : { value: data };
+  delete meta.pngBase64;
+  const content = [
+    {
+      type: "text",
+      text: JSON.stringify(meta, null, 2)
+    }
+  ];
+  if (png && data?.truncated !== true) {
+    content.push({
+      type: "image",
+      data: png,
+      mimeType: data?.mimeType || "image/png"
+    });
+  }
+  return { content };
 }
 function createMcpServer() {
   const mcpServer = new McpServer({
@@ -25081,10 +25466,10 @@ function createMcpServer() {
   mcpServer.registerTool(
     "screenshot_tab",
     {
-      description: "Capture full-page PNG of a tab (tabId or current active tab). Returns base64, may truncate.",
+      description: "Capture full-page PNG of a tab (tabId or current active tab). Returns the image plus a short summary. Truncated shots are text only.",
       inputSchema: {
         tabId: optionalTabId,
-        maxBase64Length: numberType().int().optional().describe("Default 120000"),
+        maxBase64Length: numberType().int().optional().describe("Default 2000000"),
         timeoutMs: numberType().int().optional().describe("Default 60000")
       }
     },
@@ -25094,7 +25479,7 @@ function createMcpServer() {
         { tabId, maxBase64Length },
         { timeoutMs: timeoutMs || 6e4 }
       );
-      return toolText(data);
+      return toolScreenshot(data);
     }
   );
   mcpServer.registerTool(
@@ -25125,7 +25510,7 @@ function createMcpServer() {
         tabId: optionalTabId,
         width: numberType().int().optional().describe("Figma root frame width, rounded. Commonly 375/390; any width OK. Required for compare."),
         height: numberType().int().optional().describe("Viewport height, default 812. Do not pass the full artboard height."),
-        maxBase64Length: numberType().int().optional().describe("Default 120000"),
+        maxBase64Length: numberType().int().optional().describe("Default 2000000"),
         timeoutMs: numberType().int().optional().describe("Default 90000")
       }
     },
@@ -25135,7 +25520,7 @@ function createMcpServer() {
         { tabId, width, height, maxBase64Length },
         { timeoutMs: timeoutMs || 9e4 }
       );
-      return toolText(data);
+      return toolScreenshot(data);
     }
   );
   mcpServer.registerTool(
@@ -25407,12 +25792,14 @@ function createMcpServer() {
   mcpServer.registerTool(
     "scroll",
     {
-      description: "Scroll the page or a snapshot ref. With ref and no x/y, scrolls the element into view. Without ref, scrolls the window (default y=400).",
+      description: "Scroll the page or a target. With ref/selector/text and no x/y, scrolls that element into view. With x/y, sends a real wheel event at the target center, or at the viewport center when no target is given (default y=400). Use this for custom scrollers that ignore scrollTop.",
       inputSchema: {
         tabId: optionalTabId,
         ref: stringType().optional(),
-        x: numberType().optional(),
-        y: numberType().optional(),
+        selector: stringType().optional(),
+        text: stringType().optional(),
+        x: numberType().optional().describe("Horizontal wheel delta. Positive scrolls right."),
+        y: numberType().optional().describe("Vertical wheel delta. Positive scrolls down. Default 400 when a wheel is sent."),
         block: enumType(["start", "center", "end", "nearest"]).optional()
       }
     },
@@ -25641,7 +26028,12 @@ function createMcpServer() {
   return mcpServer;
 }
 async function main() {
-  startWebSocketServer();
+  try {
+    await startBridge();
+  } catch (error2) {
+    log("Bridge start failed:", error2?.message || String(error2));
+    scheduleBridgeRestart();
+  }
   const mcpServer = createMcpServer();
   const transport = new StdioServerTransport();
   await mcpServer.connect(transport);
